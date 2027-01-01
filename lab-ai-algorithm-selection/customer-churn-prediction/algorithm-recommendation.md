@@ -1,181 +1,193 @@
-# AI Algorithm & Model Recommendation Report: Enterprise Customer Churn Prediction
+# AI Algorithm & Model Recommendation Report: Enterprise Customer Churn Prediction (Global Telecom)
 
-> **Paradigm**: Supervised Learning (Binary Classification)
-> **Problem Statement**: `lab-ai-algorithm-selection/customer-churn-prediction/customer-churn-prediction.md`
-> **Skill**: `.agents/skills/ai-algorithm-selector/SKILL.md`
-> **Reference Matrix**: `.agents/skills/ai-algorithm-selector/references/algorithm-taxonomy-and-selection-matrix.md`
+> **Source problem statement**: `lab-ai-algorithm-selection/customer-churn-prediction/customer-churn-prediction.md`
+> **Skill / reference**: `.agents/skills/ai-algorithm-selector/SKILL.md`, `.agents/skills/ai-algorithm-selector/references/algorithm-taxonomy-and-selection-matrix.md` (§1 Supervised Learning: *Large structured dataset*, *Imbalanced class distribution*; §6 latency and explainability spectra)
 
 ---
 
 ## 1. Executive Summary
 
-A global telecommunications provider loses approximately 18% of its 18 million subscribers every year. Retention today relies on manual SQL reports, static rules ("no login for 30 days"), and reactive signals such as complaints and contract-expiry alerts, all of which catch churn too late and generate high false-positive rates. The business wants a predictive model that flags customers at risk of discontinuing their subscription or going inactive for 90+ consecutive days, early enough for Customer Success and Marketing to intervene, with a real-time (<500 ms) score available inside the CRM and a daily batch score for campaign targeting.
+A global telecom provider loses about 18% of its 18 million customers a year. Its retention teams work from manual SQL reports and rules such as "no login for 30 days". These flag customers too late and produce many false positives. The goal is a 90-day churn-risk score that the CRM shows in real time (<500 ms, up to 5,000 predictions/s). Every score must carry a per-customer explanation (SHAP) that customer success can act on. The business target is churn down from 18% to below 14%.
 
-We recommend a **supervised binary classification** approach built on **LightGBM** (gradient-boosted decision trees) as the primary algorithm, trained on the ~240 structured features already available from CRM, billing, usage, support, digital, and marketing systems. LightGBM's histogram-based split finding and native handling of missing values and categorical features make it well suited to the dataset's scale (18M customers, ~900M monthly activity records, ~8% missing values), and it directly supports `scale_pos_weight` / custom loss to address the 18% churn class imbalance. TreeSHAP gives the per-customer, per-feature explanations the Customer Success team needs. **XGBoost** is the ranked alternative (near-identical accuracy profile, slightly different regularization and categorical handling, useful as a second model in an A/B or champion/challenger setup), and **Logistic Regression with Target/WoE encoding** is the baseline that sets the accuracy floor and gives the business a fully transparent fallback model. The architecture maps directly onto the already-specified Azure stack: Azure ML for training, Feast for the feature store, MLflow for registry/tracking, KServe on AKS for serving, and Prometheus/Grafana for monitoring.
+**Recommendation:** use **supervised binary classification with LightGBM (gradient-boosted decision trees)** on about 240 structured features from CRM, billing, usage, support, digital and marketing data. XGBoost is the alternative and a regularised Logistic Regression is the baseline. The matrix maps this scenario directly: a large tabular dataset (>1M rows), mixed types, about 8% missing values, 18% imbalance, a strict latency SLA and a TreeSHAP requirement all point to GBDT. Deep learning is not justified. The data is tabular, GPU capacity is limited, and the 5,000 predictions/s at <500 ms requirement is met comfortably by CPU-served trees. The recommended serving design is nightly batch scoring into Feast/Redis, with a KServe endpoint for the few customers not yet scored, plus TreeSHAP reason codes.
 
-Expected outcome: the model should support a reduction in annual churn from 18% toward the 14% target by surfacing high-risk customers early enough for retention offers to work, while keeping real-time scoring latency under the 500 ms CRM SLA and refreshing predictions daily. **Confidence: High.** The problem is well-specified, the data is abundant, labeled, and structured, and the recommended algorithm family is the industry-standard, production-proven choice for this exact profile (large tabular dataset, moderate imbalance, mandatory explainability, Azure-native MLOps stack). The main open risk is whether the stated **Precision ≥ 85% and Recall ≥ 80% simultaneously** is achievable without redefining the operating threshold or the business cost function (see Sections 10 and 15).
+**Expected performance:** realistic ROC-AUC is **0.85–0.90**, with PR-AUC as the operating metric. The stated targets of Precision ≥85% *and* Recall ≥80% *and* AUC >0.90 are probably not achievable together at an 18% base rate. They should be renegotiated into a cost-based operating point (see §10 and §15). **Confidence: Medium-High** on the algorithm choice, **Medium** on hitting the stated metric targets.
 
 ---
 
 ## 2. Business Problem Analysis
 
-* **Business Objective**: Proactively identify customers likely to churn (cancel or go inactive 90+ days) within the next 90 days, so Customer Success and Marketing can run targeted retention interventions before the customer leaves.
-* **Current Process**: Manual SQL reports, static business rules (e.g., no login for 30 days), customer complaints, call-center escalations, and contract-expiration alerts — all lagging indicators that surface churn risk too late and with a high false-positive rate.
-* **Pain Points**:
-  * Rule-based triggers are reactive and fire only after disengagement is already visible.
-  * No way to combine 240 signals across CRM, billing, usage, support, digital, and marketing into a single risk score.
-  * High false-positive rate from current methods erodes trust in retention alerts and wastes campaign budget.
-  * No systematic explanation of *why* a customer is at risk, which blocks personalized intervention design.
-* **Expected Outcome**: ≥20% reduction in churn, improved retention-campaign conversion, higher customer lifetime value, lower acquisition cost, improved NPS.
+* **Business Objective**: Identify customers likely to churn within 90 days so retention campaigns can intervene early. This reduces revenue loss, acquisition cost and NPS damage.
+* **Current Process**: Manual SQL reports, business rules (no login for 30 days), complaints, call-centre escalations and contract-expiry alerts. These are reactive and lagging.
+* **Pain Points**: Late detection, many false positives that waste offers, no hidden-pattern discovery, and no per-customer reason for the risk.
+* **Expected Outcome**: Churn 18% → <14% (the text also says "at least 20% reduction", which is ≈14.4%, so the two figures are slightly inconsistent). Campaign conversion +25%, CAC −15%, CLV +10%, NPS up.
 * **Success Criteria**:
-  * *Business KPIs*: Annual churn 18% → <14%; retention-campaign conversion +25%; CAC −15%; CLV +10%.
-  * *Technical KPIs*: Precision ≥ 85%, Recall ≥ 80%, ROC-AUC ≥ 0.90, inference latency <500 ms, daily model refresh (scoring), weekly retraining, <3% performance degradation between retraining cycles.
-* **Stakeholders**: Customer Success, Marketing, Sales Managers, Customer Support, Executive Leadership (primary); Data Science, Business Analysts, CRM platform, Mobile Application (secondary).
-* **Constraints**:
-  * **Regulatory**: GDPR and broader customer-privacy regulation on 18M EU/global subscriber records.
-  * **Explainability**: Mandatory — feature importance, SHAP, customer risk score, primary churn drivers must be surfaced to non-technical Customer Success users.
-  * **Infrastructure**: Limited GPU; existing Azure environment (Azure ML, ADLS Gen2, AKS/KServe, Feast, MLflow, GitHub Actions already standardized).
-  * **Budget**: Annual AI budget capped at USD 600,000, which rules out large-scale deep learning or foundation-model fine-tuning for a tabular problem that does not need it.
-  * **Latency**: Real-time CRM API lookups must return in <500 ms; batch scoring runs daily across 18M customers.
+  * *Business*: the KPIs above.
+  * *Technical (stated)*: Precision ≥85%, Recall ≥80%, ROC-AUC ≥0.90, latency <500 ms, 99.95% availability, 5,000 predictions/s, weekly retraining, <3% degradation between cycles.
+* **Stakeholders**: Customer Success, Marketing, Sales Managers, Support, Executives (primary). Data Science, BI, CRM platform, Mobile app (secondary).
+* **Constraints**: GDPR, ISO 27001, SOC 2, RBAC, encryption, audit logging and PII masking. Explainability is mandatory. Limited GPU. Azure-only stack (AzureML, ADLS Gen2, Event Hubs, AKS + KServe, Feast, MLflow, Prometheus/Grafana, GitHub Actions). Annual AI budget is capped at USD 600K.
 
 ---
 
 ## 3. AI Suitability Assessment
 
 * **Alternatives Considered**:
-  * **Business rules / thresholds (current state)**: Simple and transparent, but can only encode a handful of hand-picked signals (e.g., "no login for 30 days") and cannot learn the non-linear interactions across 240 features that actually separate churners from non-churners. This is the root cause of today's high false-positive rate.
-  * **SQL reports / BI dashboards**: Good for retrospective reporting ("how many churned last month") but cannot produce a forward-looking, per-customer probability score, and cannot run in real time inside the CRM.
-  * **Survival analysis (Cox PH, Kaplan-Meier)**: A legitimate complementary technique for estimating *time-to-churn*, but heavier to productionize for a real-time risk score and less of an industry-standard fit for the stated classification target ("Yes/No within 90 days") and the ≥0.90 ROC-AUC success criterion than a direct binary classifier.
-  * **Workflow automation / RPA**: Can automate the *downstream* retention workflow (triggering an offer once a risk score is produced) but has no predictive capability itself.
-  * **Generative AI / RAG**: Not applicable — this is a structured tabular prediction problem, not a knowledge-retrieval or free-text generation task. An LLM has no natural role in the scoring path; at most it could later help draft the retention-offer copy, which is out of scope here.
-* **Why ML Is Recommended**: The task requires learning a non-linear decision boundary across ~240 heterogeneous, interacting features (tenure, billing, usage, support interactions, digital engagement, campaign response) to produce a ranked, calibrated probability of churn per customer, refreshed daily and queryable in real time. This is a textbook supervised classification problem with abundant historical labels (five years, 18M customers), and gradient-boosted trees on tabular data are the proven, production-grade way to extract that signal at the accuracy/latency/explainability levels required. Simpler alternatives (rules, SQL) are already in place and are precisely what the business says is failing.
-* **Why ML Is NOT Recommended (scope limits)**: ML should not replace the final retention *decision* — it should feed a risk score and driver explanation into the existing Customer Success / Marketing workflow, where humans (or a downstream rules/optimization layer) decide the specific offer. Deep learning (TabNet, FT-Transformer) and foundation-model approaches are not justified: the data is structured tabular, not image/text/audio, GPU infrastructure is limited, and the budget favors a lean, CPU-trainable solution with mature tooling.
+  | Alternative | Verdict |
+  | :--- | :--- |
+  | Business rules / SQL (current) | Already in place and failing. With 240 features and interaction effects, rules cannot separate signal from noise. Keep the strongest rules as features and as a baseline. |
+  | BI dashboards | Useful for the executive KPI view but not predictive. |
+  | Survival / hazard analysis (Cox, RSF) | Viable for "when" questions and a good later extension. It is not needed for a 90-day-window decision. |
+  | RAG / GenAI | Not applicable to the core score. Call transcripts could be summarised or embedded later as an optional feature source. |
+  | Optimisation (offer allocation) | Complementary. It applies *after* scoring, to choose who gets which offer under a budget (uplift modelling / bandits, see §14). |
+* **Why ML Is Recommended**: There is a large volume of labelled history (18M customers, 5 years), a clear binary target, and a measurable financial payoff for each correct early catch. Behavioural signals (usage decay, billing disputes, ticket patterns) interact non-linearly, which is where GBDTs clearly beat static rules.
+* **Why ML Is NOT Recommended**: Not applicable. ML is justified. The one caveat is that a churn *score* does not by itself reduce churn; the intervention does. Success depends on campaign design and on measuring lift with holdout groups.
 
 ---
 
 ## 4. Problem Classification
 
-* **ML Task Category**: Binary Classification (Churn: Yes / No), with the underlying score used as a probability-ranked risk list (practically also a ranking/prioritization problem for campaign targeting).
-* **Data Modality**: Structured tabular data (CRM, billing, usage, support, digital, marketing features), with an implicit time-series/behavioral component (usage trends, tenure, recency of engagement) captured via engineered features rather than raw sequence modeling.
-* **Learning Paradigm**: Supervised Learning (historical churn labels are available for five years of data).
-* **Execution Mode**: Hybrid — offline daily batch scoring across the full 18M-customer base, plus a real-time synchronous API (<500 ms) for on-demand scoring inside the CRM when a Customer Success representative opens a profile.
-* **Classification Reasoning**: The target variable ("Customer Churn: Yes/No," defined as cancellation or 90+ consecutive days of inactivity) is a clean, fully-labeled binary outcome with five years of historical ground truth. The feature set is overwhelmingly structured/tabular (~240 features: demographics, contract, billing, usage, support, digital, marketing), which strongly favors tree-based supervised classifiers over deep sequence or representation-learning approaches. Daily batch scoring satisfies the campaign-targeting use case; the real-time API requirement is satisfied by serving the same trained model behind a low-latency endpoint rather than needing a separate streaming model.
+* **ML Task Category**: Binary classification (churn within 90 days), with calibrated probabilities used as a risk score.
+* **Data Modality**: Structured tabular data (about 900M monthly activity records aggregated into about 240 features per customer-snapshot). Call transcripts are unstructured but optional.
+* **Learning Paradigm**: Supervised learning.
+* **Execution Mode**: Hybrid. Daily batch scoring of all customers into the online store, plus a low-latency real-time API for CRM lookups and on-demand re-scoring.
+* **Classification Reasoning**: Historical churn labels exist, the output is a yes/no probability with a fixed horizon, and the inputs are tabular. That makes this classical supervised tabular classification rather than a deep-learning, unsupervised or RL problem.
+
+> **Label definition warning**: "Churned = terminated *or inactive >90 days*" makes the label partly a function of inactivity features. Build the training set as *features observed at snapshot date T → label over (T, T+90d]*, and exclude or lag any inactivity signals that overlap the label window. Otherwise the model leaks the target and the reported AUC will be inflated.
 
 ---
 
 ## 5. Data Assessment
 
 ### Data Type
-* Structured / tabular (CRM, billing, usage, support, digital, marketing systems), joined into a single customer-level feature table with monthly activity history.
+* Structured tabular, plus aggregated time-series behaviour, with optional text (call transcripts).
 
 ### Data Quality
-* **Dataset Size**: 18 million customers; ~900 million monthly activity records; five years of history.
-* **Features**: ~240 structured features spanning numerical (tenure, monthly bill, usage volumes, ticket counts, CSAT) and categorical (subscription type, contract duration, payment method, complaint category, device type) types. Call transcripts exist but are unstructured text and are out of scope for the core tabular model (optional future NLP enrichment — see Section 9).
-* **Label Availability**: Fully labeled — historical churn outcomes are available for five years, enabling supervised training and temporal backtesting.
-* **Missing Values**: Moderate (~8%), consistent with gradient-boosted trees' native missing-value handling (no mandatory imputation required for LightGBM/XGBoost, though imputation is still useful for the linear baseline).
-* **Class Imbalance**: Moderate — ~18% positive (churn) class, well within the range gradient-boosted trees handle natively via `scale_pos_weight` / class weighting, without requiring aggressive resampling (e.g., SMOTE is not necessary at this ratio and risks introducing synthetic-sample artifacts at 18M-row scale).
-* **Outliers**: Present in billing amounts (per the problem statement); manageable via robust scaling / winsorization for the linear baseline, and largely immaterial to split-based tree models.
-* **Historical Depth**: Five years — sufficient to capture seasonality, contract-renewal cycles, and multiple churn cohorts for temporal validation.
-* **Overall Data Quality**: **High.** The dataset is large, fully labeled, moderately imbalanced, and only moderately affected by missing values. The main quality risks are feature leakage (e.g., a "cancellation requested" flag correlated with the label) and duplicate/inconsistent CRM records, both of which are addressable in the data-preparation phase (Section 9, Section 12).
+* **Dataset Size**: 18M customers, about 900M monthly activity records. Several hundred GB in the lake; this is well within Spark / AzureML capacity.
+* **Features**: About 240 structured features (numeric, categorical and binary) across six domains. Expect several high-cardinality categoricals (device model, plan, region, complaint category).
+* **Label Availability**: Fully labelled from history (5 years). Labels for the last 90 days are immature and must be excluded.
+* **Missing Values**: Moderate (about 8%), mainly demographics. Missingness is often informative.
+* **Class Imbalance**: Moderate, about 18% positive (≈4.5:1). This is mild enough that class weights are usually sufficient and SMOTE is not needed.
+* **Outliers**: Billing amounts, roaming and data usage are heavy-tailed. Trees are robust to them, but linear and neural baselines need clipping or transforms.
+* **Historical Depth**: 5 years. This covers several seasonal cycles, but also structural shifts in pricing, products and possibly COVID-era behaviour.
+* **Overall Data Quality**: **Medium.** The volume is strong. Weak points are duplicate customer records (which must be resolved before the train/validation split, or the same customer appears in both), inconsistent addresses, seasonality and drift.
 
 ---
 
 ## 6. Recommended Learning Paradigm
 
-* **Selected Paradigm**: **Supervised Learning (Binary Classification)**.
-* **Justification**:
-  * Five years of fully labeled churn outcomes make this a direct supervised learning problem with no need for weak labels, pseudo-labeling, or unsupervised proxies.
-  * The feature set is structured and tabular at a scale (18M rows, 240 features) where gradient-boosted decision trees are both the most accurate and the most production-proven class of models — this is exactly the "Large Structured Dataset (>1M rows), Imbalanced Class Distribution" scenario in the algorithm taxonomy reference matrix.
-  * The mandatory explainability requirement (SHAP, feature importance, primary churn drivers) is most naturally and cheaply satisfied by tree ensembles with TreeSHAP, which run in milliseconds and need no surrogate model.
-  * The <500 ms real-time latency budget and the limited-GPU constraint both favor a CPU-efficient, mature algorithm family over deep learning or foundation models.
+* **Selected Paradigm**: Supervised learning (binary classification with gradient-boosted trees), plus post-hoc explainability (TreeSHAP) and probability calibration.
+* **Justification**: Rich labelled history, tabular features, a strict latency SLA, a hard explainability requirement, limited GPU and a fixed budget. GBDTs give state-of-the-art accuracy on this data type at CPU cost, with exact, fast TreeSHAP.
 * **Alternatives Considered**:
-  * **Deep Learning (TabNet / FT-Transformer)**: Rejected as the primary choice. On structured tabular data at this scale, GBDTs typically match or beat deep tabular architectures on accuracy while training far faster and needing far less GPU capacity — a decisive factor given the limited-GPU constraint and the $600K annual AI budget.
-  * **Unsupervised Learning (clustering for risk segmentation)**: Rejected as primary; it would discard the fully-labeled churn outcome that supervised learning can exploit directly. Clustering remains useful as a secondary, descriptive technique for segment-level retention strategy, not for the risk score itself.
-  * **Survival Analysis**: A valuable complementary technique for estimating *when* a customer is likely to churn, but not the primary approach given the business has defined a direct binary classification target and success metrics (Precision/Recall/ROC-AUC) framed as classification, not time-to-event, metrics.
-  * **Reinforcement Learning (retention-offer optimization)**: Out of scope for the prediction task itself; a reasonable *future* extension once the risk score exists, to optimize which retention offer to send (contextual bandit), but not a substitute for the churn classifier.
+  * *Unsupervised segmentation*: useful for campaign personas, but it does not predict churn. It is usable as an extra feature.
+  * *Deep learning (MLP, TabNet, FT-Transformer)*: no consistent gain over GBDT on tabular data, higher cost, and weaker explainability. Rejected.
+  * *Sequence models (LSTM/Transformer on monthly activity)*: the GPU budget is limited and the incremental lift is usually small compared with well-built lag and trend features. Defer to a later phase.
+  * *Survival analysis*: good complementary view for time-to-churn, but not needed for the core decision.
+  * *Uplift / causal modelling*: the right *next* step to decide whom to treat. Out of scope for this first model because it needs randomised campaign data (see §14).
 
 ---
 
 ## 7. Top Three Algorithms
 
-### Rank 1 (Recommended): LightGBM (Gradient Boosted Decision Trees)
-* **Model Category**: Gradient Boosted Decision Tree ensemble.
-* **Specific Implementation**: `LightGBM` with histogram-based leaf-wise tree growth, `scale_pos_weight` (or custom focal loss) tuned to the ~18% churn rate, native categorical feature support (subscription type, contract duration, payment method, complaint category), and native NaN handling for the ~8% missing values. Trained in Azure ML, tracked in MLflow, registered in the MLflow Model Registry, exported for serving via KServe on AKS.
+### Rank 1 (Recommended): LightGBM
+* **Model Category**: Gradient-boosted decision trees (histogram-based, leaf-wise growth).
+* **Specific Implementation**: LightGBM 4.x (`LGBMClassifier`), exported to ONNX or served through the KServe MLServer / FastAPI runtime, with `shap.TreeExplainer` for reason codes.
 * **Why Recommended**:
-  * **Business fit and data suitability**: Matches the taxonomy's primary recommendation for "Large Structured Dataset (>1M rows)" combined with "Imbalanced Class Distribution (Churn ~18%)." Handles the full 240-feature, 18M-row dataset efficiently on CPU, well inside the limited-GPU and $600K budget constraints.
-  * **Performance vs. latency compliance**: Histogram binning and leaf-wise growth give fast training (hours, not days, even at this scale) and sub-millisecond-per-record inference, comfortably inside the <500 ms real-time CRM SLA and the 5,000-predictions/second throughput requirement; daily batch scoring of 18M customers and weekly retraining are both operationally cheap.
-  * **Explainability and production readiness**: TreeSHAP gives exact, fast per-customer feature attributions (the "primary churn drivers" the Customer Success team needs), and LightGBM is a mature, widely deployed library with first-class support in Azure ML, MLflow, and ONNX export paths for KServe serving.
+  * *Business fit and data suitability*: it handles 18M rows × 240 mixed features, native NaN handling (8% missing) and native categorical splits. It is fast enough to retrain weekly in AzureML on CPU clusters.
+  * *Performance vs latency*: single-row inference is typically ~1–5 ms, so the 500 ms and 5,000 predictions/s targets are met with a small, horizontally scaled CPU deployment.
+  * *Explainability and readiness*: TreeSHAP gives exact, fast, additive per-customer attributions (primary churn drivers) and global importance. Tooling is mature (MLflow flavour, Feast, Evidently, ONNX).
+  * Imbalance is handled with `scale_pos_weight` or class weights, which suits the matrix's guidance for imbalanced classes.
 
-### Rank 2 (Alternative): XGBoost
-* **Model Category**: Gradient Boosted Decision Tree ensemble.
+### Rank 2 (Alternative): XGBoost (or CatBoost)
+* **Model Category**: Gradient-boosted decision trees.
 * **Why Alternative**:
-  * **When to switch / add**: If categorical-heavy segments (e.g., high-cardinality device or plan codes) or the regularization behavior of XGBoost's level-wise growth yields materially better validation AUC/recall on specific customer cohorts, or if the team wants a champion/challenger pair for robustness and drift-detection cross-checks. XGBoost's broader enterprise tooling footprint (including well-trodden `scale_pos_weight` and monotonic-constraint support, useful for enforcing business-sensible directionality such as "more support tickets never decreases risk") makes it a low-risk second model.
-  * **Key trade-off vs Rank 1**: Training time is typically somewhat longer than LightGBM at this row/feature count due to level-wise (vs. leaf-wise) tree growth; accuracy is usually statistically indistinguishable from LightGBM on this class of problem, so the choice between them is primarily an operational/tooling decision rather than an accuracy one.
+  * Switch to **XGBoost** if GPU-accelerated training (`gpu_hist`) becomes available, or if the team needs its more conservative regularisation or its ONNX/Treelite deployment path. Expect near-identical accuracy.
+  * Switch to **CatBoost** if high-cardinality categoricals (device model, tariff, region) dominate signal and target-leakage safety matters. It is slower to train on 18M rows.
+  * Trade-off vs Rank 1: slightly slower CPU training at this scale and somewhat more tuning effort, for marginal robustness gains. Use it in a **blended ensemble** only if the lift exceeds about 0.5 pt AUC, since an ensemble complicates SHAP.
 
-### Rank 3 (Baseline): Logistic Regression with Target/WoE Encoding
-* **Model Category**: Generalized Linear Model (regularized logistic regression).
-* **Specific Implementation**: Elastic-Net logistic regression over cleaned, imputed, target/WoE-encoded and standardized features, with `class_weight='balanced'` for the 18% imbalance.
-* **Purpose**: Establishes the minimum acceptable accuracy floor, validates the end-to-end feature pipeline before investing in tree-ensemble tuning, and gives the business a fully transparent, coefficient-level fallback model that satisfies explainability and regulatory scrutiny (e.g., GDPR-related "right to explanation" questions) even if the primary model is ever challenged.
-
-*Also evaluated and not ranked*: **Random Forest** — competitive accuracy but materially slower inference and larger model artifacts than LightGBM/XGBoost at 18M rows / 240 features with no corresponding accuracy gain. **CatBoost** — strong native categorical handling, viable future alternative if categorical cardinality grows, but no Azure/KServe tooling advantage over LightGBM today. **Neural Networks (MLP / TabNet)** — rejected per Section 6 (limited GPU, no accuracy edge on this tabular profile, weaker native explainability).
+### Rank 3 (Baseline): Regularised Logistic Regression
+* **Model Category**: Generalised linear model (L1/L2 or elastic net) with WoE or target encoding, and a rules-based heuristic as a second floor.
+* **Purpose**:
+  * Performance floor (the current rule system is the business baseline to beat).
+  * Fully transparent model for the governance and compliance conversation.
+  * Fast pipeline validation and a leakage sanity check. If a GBDT beats the baseline by an implausibly large margin, investigate leakage.
 
 ---
 
 ## 8. Algorithm Comparison Table
 
-| Evaluation Dimension | Rank 3 Baseline (Logistic Regression) | Rank 1 Recommended (LightGBM) | Rank 2 Alternative (XGBoost) |
+| Evaluation Dimension | Rank 3 Baseline (Logistic Regression) | Rank 1 Recommended (LightGBM) | Rank 2 Alternative (XGBoost / CatBoost) |
 | :--- | :--- | :--- | :--- |
-| **Business Fit** | Medium (transparent, but misses non-linear interactions) | High (matches scale, imbalance, and explainability needs) | High (near-equivalent to LightGBM) |
-| **Data Suitability** | Medium (needs careful encoding/scaling) | High (native categorical + missing-value handling) | High (native categorical + missing-value handling) |
-| **Expected Accuracy** | ROC-AUC ~0.78–0.82 | ROC-AUC ~0.90–0.93* | ROC-AUC ~0.90–0.93* |
-| **Interpretability** | Native (coefficients) | High (TreeSHAP) | High (TreeSHAP) |
-| **Scalability** | High | High (handles 18M rows / 240 features efficiently) | High (slightly higher compute per tree) |
-| **Training Time** | Fast | Fast (leaf-wise histogram growth) | Moderate (level-wise growth) |
-| **Inference Latency** | <10 ms | <50 ms (well inside 500 ms SLA) | <50 ms (well inside 500 ms SLA) |
-| **Computational Cost** | $ | $ (CPU-only) | $ (CPU-only, slightly higher than LightGBM) |
-| **Hyperparameter Complexity** | Low | Medium (tree depth, leaves, learning rate, regularization) | Medium (similar to LightGBM) |
-| **Production Readiness** | High | High (mature Azure ML / MLflow / KServe support) | High (mature Azure ML / MLflow / KServe support) |
+| **Business Fit** | Medium | High | High |
+| **Data Suitability** | Medium (needs imputation, scaling, encoding, manual interactions) | High (native NaN, categoricals, non-linear interactions) | High |
+| **Expected Accuracy** | ROC-AUC ≈ 0.78–0.82 | ROC-AUC ≈ 0.86–0.90 (PR-AUC ≈ 0.60–0.70 at 18% base rate, *estimate*) | ROC-AUC ≈ 0.86–0.90 (within ±0.5 pt of LightGBM) |
+| **Interpretability** | Native (coefficients) | High (TreeSHAP, exact and additive) | High (TreeSHAP) |
+| **Scalability** | High | High (distributed / multi-threaded, histogram-based) | High (XGBoost); Medium (CatBoost at 18M rows) |
+| **Training Time** | Fast (minutes) | Fast–Moderate (roughly 10–40 min on a multi-core CPU cluster for the full set) | Moderate (XGBoost); Moderate–Slow (CatBoost) |
+| **Inference Latency** | < 1 ms | ~1–5 ms per row | ~2–10 ms per row |
+| **Computational Cost** | $ | $–$$ (CPU only) | $$ (CPU, optional GPU) |
+| **Hyperparameter Complexity** | Low | Medium | Medium (XGBoost); Low–Medium (CatBoost defaults are strong) |
+| **Production Readiness** | High | High | High |
 
-\* Indicative ranges based on comparable enterprise churn-prediction deployments on similarly-sized tabular datasets; must be validated against this provider's actual historical data during Phase 5/6 (Model Selection / Training).
+*Accuracy figures are planning estimates from typical telecom-churn benchmarks, not measured results. They must be confirmed in Phase 5–8.*
 
 ---
 
 ## 9. Feature Engineering Recommendations
 
-1. **Missing Value Handling**: Rely on LightGBM/XGBoost's native NaN routing for the ~8% missing values in the primary model; for the logistic-regression baseline, use median imputation for numerics and a dedicated "Missing" category for categoricals, with a `was_missing` indicator flag where missingness itself may be informative (e.g., no CSAT score because the customer never contacted support).
-2. **Encoding**: Target/Frequency/WoE encoding for high-cardinality fields (device model, plan code, complaint category); low-cardinality fields (contract duration, payment method) can use native categorical handling in LightGBM or one-hot encoding for the linear baseline.
-3. **Scaling & Normalization**: Not required for GBDTs; apply RobustScaler/Yeo-Johnson to billing and usage amounts for the logistic-regression baseline to blunt the stated billing-amount outliers.
-4. **Feature Selection**: SHAP-based pruning after an initial full-feature LightGBM run to cut the ~240 raw features down to the subset that materially drives predictive power, reducing both training cost and model-governance review burden; drop near-constant and highly correlated (|ρ| > 0.95) features.
-5. **Feature Creation (highest-leverage step)**: Tenure buckets; contract-renewal proximity (days to contract end); billing trend (3/6-month rolling delta in monthly bill, discount changes, missed/late payments); usage trend (rolling change in voice/data/SMS usage, sudden drop-offs); support signal (ticket count and recency, unresolved tickets, CSAT trend); digital engagement (login frequency trend, app session duration, feature adoption rate, days-since-last-login); marketing responsiveness (campaign/offer acceptance rate, email engagement, loyalty-program participation). Trend/delta features (this month vs. trailing average) are typically the strongest churn predictors in telecom and should be prioritized over raw point-in-time values.
-6. **Outlier Handling**: Winsorize or cap extreme billing amounts for the linear baseline; leave as-is for tree models, which split on thresholds and are naturally robust to outlier magnitude.
-7. **Class Balancing**: `scale_pos_weight` (LightGBM/XGBoost) or `class_weight='balanced'` (logistic regression) tuned to the observed ~18% churn rate; avoid SMOTE-style synthetic oversampling at this row count and imbalance ratio, where it adds training cost without a demonstrated accuracy benefit over weighted loss. Select the final decision threshold via the PR curve rather than the default 0.5 cutoff.
-8. **Data Augmentation**: Not applicable — tabular churn data at this scale does not benefit from synthetic augmentation techniques designed for vision/audio/text.
-9. **Domain-Specific Processing**: Strict **temporal feature construction** — every rolling/trend feature must be computed using only data available as of the scoring date, to avoid leaking post-outcome information (e.g., a "cancellation requested" flag must never enter the feature set). Exclude call-transcript free text from the core tabular model; treat it as an optional Phase-2 enrichment (e.g., sentiment/complaint-intent classification feeding in as a derived numeric feature) rather than a dependency for the initial model.
+1. **Missing Value Handling**: Use LightGBM's native NaN handling. Add `is_missing` flags for demographic fields (missingness is informative). Use median imputation only in the logistic-regression baseline.
+2. **Encoding**: Use native categorical handling in LightGBM for low and medium cardinality. Use out-of-fold target or frequency encoding for high-cardinality fields (device model, region). WoE encoding for the baseline.
+3. **Scaling & Normalisation**: Not required for trees. For the baseline use RobustScaler with log1p on skewed billing and usage features.
+4. **Feature Selection**: Remove near-constant and highly collinear features, then prune with SHAP importance plus permutation importance on a *temporal* validation set. Target about 120–180 features in production. Remove sensitive or proxy attributes unless the fairness review approves them.
+5. **Feature Creation** (the largest expected gain):
+   * *Trend/decay*: 1/3/6/12-month usage, spend and login deltas and ratios (e.g. data usage last 30 days vs trailing 6-month average).
+   * *Billing stress*: late-payment count, outstanding-balance ratio, bill-shock (change vs median), discount expiry date.
+   * *Lifecycle*: months to contract end, tenure buckets, recent plan or device change, days since last upgrade.
+   * *Service experience*: tickets in the last 30/90 days, unresolved tickets, repeat contacts, CSAT trend, network-quality complaints.
+   * *Engagement*: app and web session trend, feature adoption, days since last login, campaign response and offer-acceptance history.
+   * *Optional text*: sentiment or topic embeddings from call transcripts (Phase 2 only, after PII masking).
+6. **Outlier Handling**: Winsorise (1st/99th percentile) billing and usage features for the baseline. Trees are unaffected. Keep extreme values as an explicit flag.
+7. **Class Balancing**: `scale_pos_weight` ≈ 4.5 or equivalent class weights, then **probability calibration** (isotonic or Platt on a held-out temporal slice). Avoid SMOTE-NC at this scale because it distorts probabilities and adds cost. Choose the threshold from the cost curve rather than defaulting to 0.5.
+8. **Data Augmentation**: Not applicable.
+9. **Domain-Specific Processing**:
+   * Build snapshot-based training rows (customer × month-end) with a strict point-in-time join via Feast's offline store, so no future information enters the features.
+   * Resolve duplicate customer IDs *before* splitting. Split by customer, not by row.
+   * Add seasonality features (month, holiday, billing-cycle day) and review stability across regions and products.
 
 ---
 
 ## 10. Evaluation Metrics
 
-* **Primary Optimization Metric**: **ROC-AUC** (target ≥ 0.90, as specified), used for model selection and comparison because it is threshold-independent and robust to the moderate 18% imbalance.
-  * *Metric definition caveat*: The stated **Precision ≥ 85% and Recall ≥ 80% simultaneously** are both high and, depending on the achieved score distribution, may sit on different points of the same PR curve — pushing one up typically pulls the other down. This trade-off, and the actual business cost of a false positive (an unnecessary retention offer) versus a false negative (a lost customer), should be revisited with stakeholders in Phase 1/8 so the operating threshold is chosen deliberately (e.g., via expected-value/cost-weighted threshold selection) rather than assumed achievable by default.
-* **Secondary Metrics**: PR-AUC (more informative than ROC-AUC under imbalance for operating-point selection), F1-Score, Accuracy, Log-Loss (for probability calibration quality, important since Marketing will act on the score, not just the label), and **Precision@K / Recall@K** at the campaign-budget-sized top-K customers, which is often the more actionable metric for a retention team with a fixed number of outbound offers per cycle.
-* **Cross-Validation Strategy**: **Temporal (time-based) splits** — train on earlier cohorts, validate/test on later cohorts — to respect the 90-day forward-looking label definition and avoid leaking future behavior into training; **Stratified K-Fold** within each temporal window to manage the 18% class imbalance during hyperparameter search.
-* **Hyperparameter Tuning Framework**: **Optuna**, optimizing ROC-AUC/PR-AUC on the temporal validation set, with a hard constraint that inference latency on the candidate model must stay under 500 ms (reject trials that don't meet the production SLA on a representative CRM-call benchmark).
+* **Primary Optimisation Metric**: **PR-AUC** (average precision) for model selection, since it is more informative than ROC-AUC at an 18% base rate. Track **ROC-AUC** for the stated KPI.
+* **Secondary Metrics**:
+  * Precision, Recall and F1/F2 at the chosen threshold.
+  * **Lift and capture rate in the top decile(s)**. This is the business-relevant number, because retention budget limits the contact list.
+  * Log-loss and Brier score plus a calibration curve (scores are shown to users as probabilities).
+  * Expected net retention value at threshold: `TP × (saved CLV × acceptance rate) − (TP+FP) × offer cost`.
+  * Fairness across country, age band and product (subject to legal review), and SHAP stability.
+  * Serving p95/p99 latency, throughput and availability.
+* **Cross-Validation Strategy**: **Temporal (out-of-time) split** with rolling-origin validation, e.g. train on months 1–48, validate on 49–54, and hold out the final 6 months. Group by customer ID so the same customer never appears on both sides. Do not use plain random K-fold, which leaks future behaviour.
+* **Hyperparameter Tuning Framework**: Optuna (TPE with pruning) on AzureML sweep jobs, logged to MLflow.
+
+> **Target-realism note**: At an 18% base rate, *Precision ≥85% and Recall ≥80% simultaneously* requires a near-separable problem (ROC-AUC well above 0.95). Published telecom churn models typically land around 0.80–0.90 AUC, partly because churn has non-behavioural causes such as a competitor's offer or relocation. "Accuracy ≥85%" is also weak, since predicting "no churn" for everyone already gives 82%. Recommend agreeing with the business on a **decision-cost operating point** (e.g. recall ≥70% at precision ≥50%, or top-decile lift ≥3×) and tracking the stated targets as stretch goals.
 
 ---
 
 ## 11. Production Architecture & MLOps
 
-* **Inference Mode**: Hybrid — real-time synchronous API for CRM profile lookups (<500 ms) and daily batch scoring across all 18M customers for campaign targeting.
-* **Training Mode**: Offline, with weekly scheduled retraining (per the stated Technical KPI) on a rolling historical window.
-* **Feature Store**: **Feast** (as specified), serving the same engineered features (tenure, billing trend, usage trend, support signal, digital engagement, campaign responsiveness) consistently to both the batch scoring job and the real-time API, eliminating train/serve skew.
-* **Model Registry**: **MLflow Model Registry** (as specified), versioning the LightGBM model artifact together with its feature schema, SHAP background dataset, and calibration threshold for audit and rollback.
-* **Experiment Tracking**: **MLflow** (as specified), tracking every Optuna trial's hyperparameters, ROC-AUC/PR-AUC, latency benchmark, and SHAP summary.
-* **Model Serving**: **KServe on AKS** (as specified), serving the LightGBM model (ONNX-exported where beneficial for latency) behind the CRM-facing real-time endpoint, with the same artifact used by the daily batch-scoring job.
-* **CI/CD Pipeline**: **GitHub Actions** (as specified) — unit tests on feature-engineering code, data-schema validation, model-quality gates (minimum ROC-AUC/Recall thresholds before promotion), latency load tests, then promotion through MLflow stages (Staging → Production).
-* **Monitoring & Drift Detection**: **Prometheus + Grafana + Azure Monitor** (as specified) for latency, throughput, and error-rate dashboards; **PSI / KS-test** on feature distributions and on the predicted-score distribution to catch data/concept drift between the weekly retrains; alerting on the <3% performance-degradation KPI.
-* **Deployment Strategy**: **Shadow mode** first (score in parallel with the current rule-based process, no CRM exposure), then **canary** rollout by customer segment or region, with automatic rollback on latency or quality-gate regressions, before full production cutover.
-* **Retraining Strategy**: **Scheduled weekly** (per the stated KPI), supplemented by **drift-triggered** retraining if PSI on key features or the score distribution exceeds threshold between cycles.
+* **Inference Mode**: **Hybrid.**
+  * Daily batch scoring of all 18M customers in AzureML / Spark, written to the Feast online store and the CRM. This is the primary path.
+  * A KServe real-time endpoint for on-demand re-scoring and fresh-event cases (e.g. after a ticket or plan change), plus TreeSHAP reason codes returned with each score.
+  * The CRM reads pre-computed scores and reasons through a cached API. This makes the 500 ms SLA easy to meet and keeps 5,000 predictions/s cheap.
+* **Training Mode**: Offline, weekly scheduled retraining on a sliding or expanding window, with a champion/challenger gate. The "daily model refresh" in the statement is read as *daily re-scoring with fresh features*, not daily retraining. This should be confirmed with the business.
+* **Feature Store**: Feast (offline store on ADLS Gen2, online store on Azure Cache for Redis). Use point-in-time-correct joins. Event Hubs feeds streaming features such as recent tickets and logins.
+* **Model Registry**: MLflow registry (stages: Staging → Production) with model cards and data lineage.
+* **Experiment Tracking**: MLflow on AzureML.
+* **Model Serving**: KServe on AKS (LightGBM or ONNX runtime). It runs on CPU with HPA autoscaling, a minimum of 3 replicas across availability zones (99.95% target), and a separate explainer step.
+* **CI/CD Pipeline**: GitHub Actions for tests, data-contract checks, training pipeline triggers, model validation gates and GitOps deployment to AKS.
+* **Monitoring & Drift Detection**: Prometheus + Grafana for latency, error rate and throughput. Azure Monitor for infrastructure. Evidently (or an equivalent job) for PSI / KS feature drift, score drift, calibration and prediction-vs-outcome performance. Outcomes arrive with a 90-day delay, so monitor leading indicators (score distribution, drift) and backfill true performance as labels mature.
+* **Deployment Strategy**: Shadow → canary (5–10% of traffic) → full rollout, with automatic rollback. Retention campaigns run with a **randomised control group** so model value and uplift are measurable.
+* **Retraining Strategy**: Weekly scheduled, plus drift-triggered retraining (PSI > 0.2 on key features, or a calibration breach). Promotion requires the new model to be no worse than −3% against the champion on the temporal holdout.
+* **Security/Compliance**: Private endpoints and VNet isolation, Key Vault, RBAC, encryption at rest and in transit, audit logs, PII masking before feature creation, data minimisation and retention limits, a GDPR lawful-basis and DPIA review, and a documented process for explaining automated decisions. Reason codes should use business-readable labels rather than raw feature names.
 
 ---
 
@@ -183,14 +195,19 @@ Expected outcome: the model should support a reduction in annual churn from 18% 
 
 | Risk | Likelihood | Impact | Mitigation Strategy |
 | :--- | :--- | :--- | :--- |
-| **Feature leakage** (e.g., a cancellation-flow flag or post-outcome field entering training) | Medium | High | Strict temporal splits; pipeline-scoped feature construction that only uses data available as of the scoring date; feature-provenance review in Phase 4. |
-| **Data drift / concept drift** (seasonal usage shifts, new subscription products, pricing changes) | High | Medium | Weekly scheduled retraining; PSI/KS-test monitoring with drift-triggered retraining; per-segment models if new products diverge sharply from historical patterns. |
-| **Precision/Recall targets in tension** (85% precision and 80% recall simultaneously may not both be achievable at one threshold) | Medium | Medium | PR-curve-based threshold selection tied to the actual cost of false positives vs. false negatives; revisit targets with stakeholders if the achieved curve cannot meet both simultaneously. |
-| **Class imbalance miscalibration** (score not well-calibrated as a true probability, misleading Marketing's campaign sizing) | Medium | Medium | Monitor Log-Loss/calibration curves in addition to ROC-AUC; consider isotonic/Platt calibration on top of the raw model score. |
-| **Duplicate / inconsistent CRM records** inflating or deflating customer-level feature aggregates | Medium | Medium | Deduplication and identity-resolution step in data preparation (Phase 3); data-quality checks in CI. |
-| **GDPR / privacy compliance** on 18M customer records with sensitive demographic and billing data | Medium | High | Data minimization and masking for sensitive fields; role-based access control; encryption at rest/in transit; audit logging; explicit lawful basis and explainability (SHAP) to support any "right to explanation" request. |
-| **Over-reliance on automation eroding Customer Success judgment** (false positives causing unnecessary retention offers; false negatives losing customers silently) | Medium | Medium | Present risk score with top SHAP drivers rather than a bare label; keep a human-in-the-loop for the actual retention action; track false-positive cost (offer budget) alongside recall. |
-| **Model degradation beyond the 3% KPI threshold between retraining cycles** | Medium | Medium | Automated performance-degradation alerting in Grafana; fallback to the previous MLflow-registered model version via canary rollback. |
+| **Target leakage / label overlap** (inactivity-based churn definition, post-churn signals, duplicates across splits) | High | High | Point-in-time feature joins, a strict 90-day label window with feature lags, customer-grouped temporal splits, a leakage review and a baseline sanity check. |
+| **Unrealistic metric targets** (P ≥85% and R ≥80% and AUC ≥0.90) | High | Medium | Agree a cost-based operating point and decile-lift targets early. Report both stated and realistic targets. |
+| **Data drift** (pricing changes, new products, new countries) | High | Medium | PSI/KS monitoring, weekly retraining, per-country and per-product performance slices. |
+| **Concept drift and seasonality** | Medium | High | Rolling temporal validation, seasonal features, drift-triggered retraining, champion/challenger. |
+| **Score is not action** (model predicts churn but offers fail, or target customers are unpersuadable) | Medium | High | Randomised holdout, uplift modelling in the next phase, and offer-cost-aware thresholds. |
+| **False positives wasting offers / false negatives losing customers** | Medium | High | Cost-sensitive threshold, calibrated probabilities, tiered actions by risk and CLV. |
+| **Explainability gap** (SHAP attributions are not causal) | Medium | Medium | Describe SHAP outputs as "associated drivers", map features to business reason codes, and validate with customer-success users. |
+| **GDPR / privacy (profiling, automated decisions)** | Medium | High | DPIA, data minimisation, PII masking, human-in-the-loop for actions, audit logs, and exclusion of special-category data. |
+| **Bias / fairness** (age, region, proxies) | Medium | Medium | Fairness audit across segments, remove or justify proxy features, and keep model cards. |
+| **Delayed or incomplete data pipelines / stale features** | Medium | Medium | Data contracts, freshness SLAs, fallback to last-known score and flagged staleness. |
+| **Latency spikes / availability** | Low | Medium | Pre-computed scores plus cache, HPA, multi-zone replicas, ONNX runtime, load tests at 2× peak. |
+| **Overfitting** | Medium | Medium | Early stopping, regularisation, temporal holdout, and feature pruning. |
+| **Budget overrun** (USD 600K/yr) | Low | Medium | CPU-first design, spot or low-priority AzureML clusters, and right-sized AKS. |
 
 ---
 
@@ -198,33 +215,36 @@ Expected outcome: the model should support a reduction in annual churn from 18% 
 
 | Phase | Activities | Duration |
 | :--- | :--- | :--- |
-| **1. Business Understanding** | Stakeholder alignment on KPI definitions; agree the Precision/Recall threshold trade-off and false-positive/false-negative cost weighting. | 2 weeks |
-| **2. Data Collection** | Source identification and data contracts across CRM, billing, usage, support, digital, and marketing systems; ingestion pipeline into Azure Data Lake. | 3 weeks |
-| **3. Data Preparation** | Deduplication, identity resolution, schema validation, missing-value audit, leakage review. | 3 weeks |
-| **4. Feature Engineering** | Trend/delta feature construction (billing, usage, support, digital engagement), encoding strategy, Feast feature-store integration. | 4 weeks |
-| **5. Model Selection** | Baseline (logistic regression), LightGBM and XGBoost candidate evaluation on temporal validation splits. | 2 weeks |
-| **6. Training** | Full-scale LightGBM/XGBoost training on 18M-customer dataset; temporal cross-validation. | 2 weeks |
-| **7. Hyperparameter Tuning** | Optuna optimization under the <500 ms latency constraint. | 2 weeks |
-| **8. Evaluation** | ROC-AUC/PR-AUC validation, PR-curve threshold selection, SHAP explainability review with Customer Success, bias/fairness audit. | 2 weeks |
-| **9. Deployment** | KServe/AKS serving setup, GitHub Actions CI/CD, shadow mode, canary rollout. | 4 weeks |
-| **10. Monitoring** | Prometheus/Grafana dashboards, PSI/KS drift detection, alerting on degradation KPI. | 2 weeks (parallel with 9) |
-| **11. Continuous Improvement** | Weekly retraining automation, drift-triggered retrains, feedback loop from Customer Success intervention outcomes. | Ongoing |
+| **1. Business Understanding** | Confirm label and horizon, reconcile KPIs (18%→14% vs −20%), agree the operating-point and cost model, define "daily refresh" vs weekly retrain, and agree the holdout campaign design. | 2 weeks |
+| **2. Data Collection** | Ingest CRM, billing, usage, support, digital and marketing data into ADLS Gen2. Set data contracts and Event Hubs streams. | 3 weeks |
+| **3. Data Preparation** | Deduplicate customer records, standardise addresses, run quality checks, and build the snapshot/label tables (excluding immature labels). | 3 weeks |
+| **4. Feature Engineering** | Build the trend, lifecycle, billing and service features. Register them in Feast with point-in-time joins and run the privacy/PII review. | 4 weeks |
+| **5. Model Selection** | Business-rule and Logistic Regression baselines, plus LightGBM, XGBoost and CatBoost bake-off on the temporal split. | 2 weeks |
+| **6. Training** | Full-data training on AzureML, class weighting, calibration and leakage checks. | 2 weeks |
+| **7. Hyperparameter Tuning** | Optuna sweeps, feature pruning and threshold optimisation on the cost curve. | 2 weeks |
+| **8. Evaluation** | Out-of-time test, lift analysis, calibration, SHAP validation with users, fairness and GDPR review. | 2 weeks |
+| **9. Deployment** | KServe on AKS, batch scoring pipeline, CRM API integration, CI/CD, shadow and canary rollout, and load testing (5,000 predictions/s). | 4 weeks |
+| **10. Monitoring** | Drift and performance dashboards, alerting, explainability and executive KPI dashboards. | 2 weeks |
+| **11. Continuous Improvement** | Weekly retraining automation, A/B and holdout measurement, uplift modelling, survival models, transcript features and multi-country rollout. | Ongoing |
+
+Indicative total to production: about **24–26 weeks**, with some phases overlapping.
 
 ---
 
 ## 14. Final Recommendation
 
-Deploy a **LightGBM gradient-boosted decision tree classifier** trained on the ~240 structured CRM, billing, usage, support, digital, and marketing features already available, with class weighting for the 18% churn rate and TreeSHAP explanations attached to every prediction. Serve it via KServe on AKS for the <500 ms real-time CRM lookup and via the same artifact for daily batch scoring of the full 18M-customer base, backed by Feast, MLflow, and the existing GitHub Actions CI/CD pipeline. Benchmark against an XGBoost challenger and a transparent logistic-regression baseline. This approach directly targets the <14% churn goal while meeting the explainability, latency, and Azure-native MLOps requirements the business has already committed to.
+Adopt **LightGBM as the production churn model**, with XGBoost or CatBoost as challengers and calibrated Logistic Regression plus the current rules as baselines. Train it on point-in-time-correct Feast features using temporal, customer-grouped validation. Serve it as daily batch scores with a KServe real-time path on AKS, including TreeSHAP reason codes for the CRM. Renegotiate the headline precision/recall targets into a cost-based operating point. Measure impact with randomised holdouts, and plan **uplift modelling** as the next step so retention spend goes to customers who can be persuaded. Together these should be able to deliver the business goal of churn below 14%. The whole design stays CPU-based and well within the USD 600K budget.
 
 ---
 
 ## 15. Confidence Level
 
-* **Confidence**: **High**
-* **Reasoning**: This is a well-specified, fully-labeled, large-scale structured-data classification problem — the exact profile gradient-boosted decision trees are proven to handle best in production. The target technology stack (Azure ML, Feast, MLflow, KServe, Prometheus/Grafana, GitHub Actions) is already standardized by the organization, removing platform-selection uncertainty. Confidence is held at "High" rather than higher only because of (1) the unresolved tension between the simultaneous Precision ≥ 85% / Recall ≥ 80% targets, which needs a stakeholder decision on threshold/cost trade-offs, and (2) the need to validate the indicative ROC-AUC range against the provider's actual historical data once training begins.
+* **Confidence**: **Medium-High** for the algorithm and architecture choice. **Medium** for meeting the stated metric targets.
+* **Reasoning**: The problem is a textbook fit for GBDT on tabular data. It is a mature approach with a large labelled dataset, a clear tooling match (Feast, MLflow, KServe, SHAP) and a comfortable latency margin. Confidence in the metrics is lower because the combined P≥85% / R≥80% / AUC≥0.90 targets look ambitious for churn, and the label definition carries leakage risk that only data work can rule out.
 * **Key Assumptions**:
-  * The five years of historical churn labels are accurate and consistently defined (cancellation or 90+ consecutive days inactive) across the full customer base.
-  * No post-outcome fields (e.g., cancellation-request flags) are present in the feature set as currently joined; a leakage audit will confirm this in Phase 3.
-  * The ~240 features are already joinable to a single customer-level table at the required historical granularity (monthly) without major additional engineering beyond what is described in Section 9.
-  * Call-transcript text is treated as an optional future enrichment, not a Phase-1 dependency.
-  * The business is willing to select a single operating threshold that balances Precision and Recall based on actual retention-offer cost, rather than requiring both targets to be hit simultaneously at the same cutoff.
+  * The 18% is an *annual* churn rate, and the 90-day prediction window has a lower base rate per snapshot. This affects precision at any threshold and must be verified.
+  * "Daily model refresh" means daily feature refresh and re-scoring, with weekly retraining.
+  * Duplicate customer records can be resolved reliably, and a customer-level ID is available across all systems.
+  * Point-in-time feature history is reconstructable for the full 5 years. Where it is not, the training window shrinks.
+  * Call transcripts are excluded from v1. GPU use is limited to optional training acceleration.
+  * Legal confirms that churn profiling is permitted under GDPR with the stated safeguards, and a retention-campaign holdout group is approved.
